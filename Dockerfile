@@ -1,4 +1,5 @@
-FROM golang:1.25-bookworm AS build
+ARG GO_VERSION=1.25
+FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
 
 COPY go.mod go.sum ./
