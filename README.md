@@ -8,7 +8,7 @@
 
 It runs as a lightweight Go web app with SQLite persistence, WhatsApp Web multi-device integration through whatsmeow, cron-based scheduling, QR or phone-code pairing, and a Neobrutalist browser dashboard protected by cookie-based JWT authentication.
 
-> **Personal automation note:** This project uses WhatsApp Web automation through whatsmeow. Keep the dependency updated because WhatsApp periodically rejects outdated web protocol versions.
+> **Personal automation note:** This project uses WhatsApp Web automation through `whatsmeow`. Keep the dependency updated because WhatsApp periodically rejects outdated web protocol versions.
 
 ## Features
 
