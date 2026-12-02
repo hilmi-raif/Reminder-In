@@ -4,125 +4,100 @@ on:
   push:
     branches: [ "main" ]
     tags: [ "v*" ]
-    paths-ignore:
-      - '**.md'
-      - '.gitignore'
   pull_request:
     branches: [ "main" ]
-    paths-ignore:
-      - '**.md'
-      - '.gitignore'
 
 permissions:
-  contents: write
-  packages: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  test-and-automerge:
-    name: Run Unit Tests & Auto-Merge Dependabot
+  validate:
+    name: Go tests and Docker build
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      go-version: ${{ steps.go.outputs.go-version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
-          go-version: "1.25"
-          cache: true
+          go-version-file: go.mod
 
       - name: Run Go Unit Tests
         run: go test -v ./...
 
-      - name: Fetch Dependabot Metadata
-        if: github.actor == 'dependabot[bot]' && github.event_name == 'pull_request'
-        id: dependabot-metadata
-        uses: dependabot/fetch-metadata@v2
+      - uses: docker/setup-qemu-action@v3
+        if: github.event_name == 'pull_request'
 
-      - name: Dependabot Auto-Merge (whatsmeow only)
-        if: github.actor == 'dependabot[bot]' && github.event_name == 'pull_request' && contains(steps.dependabot-metadata.outputs.dependency-names, 'go.mau.fi/whatsmeow')
-        run: gh pr merge --auto --squash "$PR_URL"
-        env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+        if: github.event_name == 'pull_request'
 
-  auto-tag-dependabot:
-    name: Auto-Tag Dependabot Merges
-    needs: test-and-automerge
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'dependabot[bot]'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - name: Build Docker image without pushing
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
-          fetch-depth: 0
-
-      - name: Bump Patch Tag & Push
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v1.0.0")
-          VERSION_NUMBERS="${LATEST_TAG#v}"
-          MAJOR=$(echo "$VERSION_NUMBERS" | cut -d. -f1)
-          MINOR=$(echo "$VERSION_NUMBERS" | cut -d. -f2)
-          PATCH=$(echo "$VERSION_NUMBERS" | cut -d. -f3)
-          NEW_PATCH=$((PATCH + 1))
-          NEW_TAG="v${MAJOR}.${MINOR}.${NEW_PATCH}"
-          echo "Bumping $LATEST_TAG -> $NEW_TAG for Dependabot merge"
-          git tag -a "$NEW_TAG" -m "Automated release $NEW_TAG from Dependabot update"
-          git push origin "$NEW_TAG"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: GO_VERSION=${{ steps.go.outputs.go-version }}
+          cache-from: type=gha
 
   publish-and-release:
-    name: Build Docker & Create GitHub Release
-    needs: test-and-automerge
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: Publish container image
+    needs: validate
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && vars.WHATSMEOW_AUTO_UPDATES == 'true'))
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      packages: write
+    concurrency: publish-reminderin-image
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Check current main revision
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          else
+            head_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+            if [[ "$head_sha" == "$GITHUB_SHA" ]]; then
+              echo 'current=true' >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
-      - name: Resolve Tag Metadata
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.head.outputs.current == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Resolve image version
         id: metadata
+        if: steps.head.outputs.current == 'true'
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Create GitHub Release
-        uses: actions/github-script@v7
-        env:
-          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const tag = process.env.RELEASE_TAG;
-
-            try {
-              await github.rest.repos.getReleaseByTag({ owner, repo, tag });
-              return;
-            } catch (error) {
-              if (error.status !== 404) throw error;
-            }
-
-            await github.rest.repos.createRelease({
-              owner,
-              repo,
-              tag_name: tag,
-              name: tag,
-              generate_release_notes: true,
-              draft: false,
-              prerelease: false,
-            });
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=sha-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Set up QEMU
+        if: steps.head.outputs.current == 'true'
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
+        if: steps.head.outputs.current == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry (GHCR)
+        if: steps.head.outputs.current == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -130,23 +105,36 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Docker metadata (Tags & Labels)
+        if: steps.head.outputs.current == 'true'
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=${{ steps.metadata.outputs.tag }}
-            type=raw,value=latest
+            type=raw,value=${{ steps.metadata.outputs.version }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || vars.WHATSMEOW_AUTO_UPDATES != 'true' }}
+          flavor: latest=false
 
       - name: Build and Push Docker Image
-        uses: docker/build-push-action@v6
+        if: steps.head.outputs.current == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
-            VERSION=${{ steps.metadata.outputs.tag }}
+            GO_VERSION=${{ needs.validate.outputs.go-version }}
+            VERSION=${{ steps.metadata.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi

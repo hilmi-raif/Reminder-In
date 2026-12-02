@@ -1,0 +1,106 @@
+name: Check WhatsMeow Update
+
+on:
+  schedule:
+    - cron: '17 20 * * *'
+    - cron: '17 9 3 12 *' # Temporary check: December 3, 16:17 WIB.
+  pull_request:
+    paths:
+      - '.github/scripts/*check_whatsmeow.py'
+      - '.github/workflows/whatsmeow-update-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    outputs:
+      candidate: ${{ steps.check.outputs.candidate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test version comparison
+        run: python3 -B -m unittest discover -s .github/scripts -v
+
+      - uses: actions/setup-go@v5
+        if: github.event_name != 'pull_request'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Check for a newer WhatsMeow version
+        id: check
+        if: github.event_name != 'pull_request'
+        run: python3 -B .github/scripts/check_whatsmeow.py
+
+  update:
+    if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && vars.WHATSMEOW_AUTO_UPDATES == 'true' && needs.check.outputs.candidate != ''
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: whatsmeow-updater
+    concurrency: whatsmeow-update
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Verify main merge requirements
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" | jq -e '
+            any(.[]; .type == "pull_request") and
+            any(.[]; .type == "required_status_checks" and
+              .parameters.strict_required_status_checks_policy and
+              any(.parameters.required_status_checks[];
+                .context == "Go tests and Docker build" and .integration_id == 15368))'
+
+      - name: Update Go modules
+        env:
+          CANDIDATE: ${{ needs.check.outputs.candidate }}
+        run: |
+          go get "go.mau.fi/whatsmeow@$CANDIDATE"
+          go mod tidy
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        id: app
+        with:
+          client-id: ${{ vars.WHATSMEOW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.WHATSMEOW_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1
+        id: pr
+        with:
+          token: ${{ steps.app.outputs.token }}
+          base: main
+          branch: automation/whatsmeow
+          add-paths: |
+            go.mod
+            go.sum
+          commit-message: 'chore(deps): update WhatsMeow to ${{ needs.check.outputs.candidate }}'
+          title: 'chore(deps): update WhatsMeow to ${{ needs.check.outputs.candidate }}'
+          body: 'Update `go.mau.fi/whatsmeow` to `${{ needs.check.outputs.candidate }}` from Go Proxy.'
+
+      - name: Enable squash auto-merge
+        if: steps.pr.outputs.pull-request-number != '' && steps.pr.outputs.pull-request-operation != 'closed'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+          HEAD_SHA: ${{ steps.pr.outputs.pull-request-head-sha }}
+        run: |
+          enabled=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [[ "$enabled" == 'false' ]]; then
+            gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
+          fi
